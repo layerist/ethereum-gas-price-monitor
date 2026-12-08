@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Ethereum Gas Price Monitor — v9
+Ethereum Gas Price Monitor — v9.3
 
 Highlights
 ----------
@@ -25,6 +25,8 @@ Highlights
 - Retryable HTTP status handling with Retry-After propagation
 - Configurable backoff/jitter and validated proxy URLs
 - Safer response previews and richer metrics
+- Bounded per-key rate-limit retries, signal-safe shutdown and checked output cleanup
+- Exact JSON decimal parsing and bounded decimal formatting
 
 """
 
@@ -32,15 +34,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import logging
 import math
 import os
 import random
+import re
 import signal
-from datetime import timezone
 import sys
 import time
+from contextlib import ExitStack
+from datetime import timezone
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -55,7 +60,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 APP_NAME: Final = "eth-gas-monitor"
-APP_VERSION: Final = "9.2"
+APP_VERSION: Final = "9.3"
 DEFAULT_API_URL: Final = "https://api.etherscan.io/v2/api"
 DEFAULT_CHAIN_ID: Final = "1"
 DEFAULT_TIMEOUT: Final = (5.0, 10.0)
@@ -66,9 +71,16 @@ DEFAULT_TRANSPORT_RETRIES: Final = 3
 DEFAULT_BACKOFF_BASE: Final = 1.7
 DEFAULT_MAX_BACKOFF: Final = 60.0
 DEFAULT_JITTER: Final = 0.25
+MAX_DECIMAL_DIGITS: Final = 1024
+SHUTDOWN_POLL_SECONDS: Final = 0.25
 
 logger = logging.getLogger(APP_NAME)
 stop_event = Event()
+_shutdown_signal: int | None = None
+
+
+def shutdown_requested() -> bool:
+    return _shutdown_signal is not None or stop_event.is_set()
 
 
 class ApiStatus(str, Enum):
@@ -103,7 +115,7 @@ class GasPrices:
     gas_used_ratio: tuple[Decimal, ...] = ()
 
     def as_dict(self, *, numeric: bool = False) -> dict[str, Any]:
-        convert = float if numeric else _decimal_text
+        convert = _finite_float if numeric else _decimal_text
         result: dict[str, Any] = {
             "safe": convert(self.safe),
             "propose": convert(self.propose),
@@ -209,10 +221,12 @@ def setup_logging(level: str, structured: bool) -> None:
 def create_session(settings: Settings, proxy: str | None = None) -> requests.Session:
     # Keep retries in the application layer so waits are interruptible, key rotation is
     # deterministic, and every logical HTTP attempt is represented in Metrics.
-    adapter = HTTPAdapter(max_retries=Retry(total=0), pool_connections=4, pool_maxsize=4)
     session = requests.Session()
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+    for prefix in ("https://", "http://"):
+        session.adapters[prefix].close()
+        session.mount(prefix, HTTPAdapter(
+            max_retries=Retry(total=0), pool_connections=4, pool_maxsize=4
+        ))
     session.headers.update(
         {
             "Accept": "application/json",
@@ -225,19 +239,41 @@ def create_session(settings: Settings, proxy: str | None = None) -> requests.Ses
     return session
 
 
+def _validate_decimal(value: Decimal, field_name: str) -> Decimal:
+    if not value.is_finite() or value < 0:
+        raise InvalidPayloadError(f"Invalid {field_name}: expected a finite nonnegative number")
+    if value.is_zero():
+        return Decimal(0)
+    parts = value.as_tuple()
+    # Reject pathological exponents before fixed-point formatting can allocate
+    # gigabytes of memory. Real gas prices are many orders of magnitude smaller.
+    if (len(parts.digits) > MAX_DECIMAL_DIGITS
+            or abs(parts.exponent) > MAX_DECIMAL_DIGITS
+            or abs(value.adjusted()) > MAX_DECIMAL_DIGITS):
+        raise InvalidPayloadError(f"Invalid {field_name}: decimal magnitude or precision exceeds limit")
+    return value
+
+
 def _decimal_text(value: Decimal) -> str:
-    text = format(value, "f")
+    text = format(_validate_decimal(value, "gas value"), "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def _finite_float(value: Decimal) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Gas value is outside the finite float range")
+    return result
+
+
 def _parse_decimal(value: Any, field_name: str) -> Decimal:
+    if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
+        raise InvalidPayloadError(f"Invalid {field_name}: expected a number")
     try:
-        parsed = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise InvalidPayloadError(f"Invalid {field_name}: {value!r}") from exc
-    if not parsed.is_finite() or parsed < 0:
-        raise InvalidPayloadError(f"Invalid {field_name}: {value!r}")
-    return parsed
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise InvalidPayloadError(f"Invalid {field_name}: expected a decimal number") from None
+    return _validate_decimal(parsed, field_name)
 
 
 def _parse_ratio(value: Any) -> tuple[Decimal, ...]:
@@ -246,7 +282,10 @@ def _parse_ratio(value: Any) -> tuple[Decimal, ...]:
     parts = value.split(",") if isinstance(value, str) else value
     if not isinstance(parts, (list, tuple)):
         raise InvalidPayloadError(f"Invalid gasUsedRatio: {value!r}")
-    return tuple(_parse_decimal(item, "gasUsedRatio") for item in parts)
+    ratios = tuple(_parse_decimal(item, "gasUsedRatio") for item in parts)
+    if any(ratio > 1 for ratio in ratios):
+        raise InvalidPayloadError("Invalid gasUsedRatio: expected values between zero and one")
+    return ratios
 
 
 def _joined_lower(*values: Any) -> str:
@@ -324,7 +363,7 @@ def parse_retry_after(value: str | None) -> float | None:
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=timezone.utc)
         return max(0.0, retry_at.timestamp() - time.time())
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -340,23 +379,29 @@ class ApiKeyPool:
         self._cursor = 0
         self._lock = Lock()
 
-    def acquire(self) -> str:
+    def acquire(self, excluded: set[str] | None = None) -> str:
         with self._lock:
             now = time.monotonic()
             count = len(self._keys)
             usable = 0
+            eligible = 0
             for offset in range(count):
                 index = (self._cursor + offset) % count
                 key = self._keys[index]
                 if key in self._disabled:
                     continue
                 usable += 1
+                if excluded is not None and key in excluded:
+                    continue
+                eligible += 1
                 if self._cooldowns.get(key, 0.0) <= now:
                     self._cursor = (index + 1) % count
                     return key
             if usable == 0:
                 raise NoUsableApiKeys("All API keys are disabled")
-            retry_after = self._seconds_until_available_unlocked(now)
+            if eligible == 0:
+                raise RateLimitError("Per-sample rate-limit retry budget exhausted")
+            retry_after = self._seconds_until_available_unlocked(now, excluded)
         raise AllKeysCoolingDown("All API keys are cooling down", retry_after=retry_after)
 
     def cooldown(self, key: str, seconds: float | None = None) -> None:
@@ -371,11 +416,13 @@ class ApiKeyPool:
             self._disabled.add(key)
             self._cooldowns.pop(key, None)
 
-    def _seconds_until_available_unlocked(self, now: float) -> float:
+    def _seconds_until_available_unlocked(
+        self, now: float, excluded: set[str] | None = None
+    ) -> float:
         deadlines = [
             self._cooldowns.get(key, now)
             for key in self._keys
-            if key not in self._disabled
+            if key not in self._disabled and (excluded is None or key not in excluded)
         ]
         if not deadlines:
             return 0.0
@@ -402,18 +449,27 @@ def _redact_api_key(message: str, api_key: str) -> str:
     return message
 
 
+def _safe_error_text(message: str, api_key: str) -> str:
+    message = _redact_api_key(message, api_key)
+    # URLs in transport errors can also contain proxy or HTTP credentials.
+    message = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", message)
+    message = "".join(char if char.isprintable() else " " for char in message)
+    return message if len(message) <= 500 else message[:500] + "…"
+
+
 def _safe_request_error(exc: requests.RequestException, api_key: str) -> requests.RequestException:
     """Remove API credentials from request exceptions, which may include full URLs."""
+    if isinstance(exc, requests.exceptions.ProxyError):
+        # Proxy errors can contain credentials outside a recognizable URL.
+        return requests.RequestException("ProxyError: unable to connect to proxy")
     return requests.RequestException(
-        f"{type(exc).__name__}: {_redact_api_key(str(exc), api_key)}"
+        f"{type(exc).__name__}: {_safe_error_text(str(exc), api_key)}"
     )
 
 
 def _safe_api_error(exc: EtherscanError, api_key: str) -> EtherscanError:
     """Retain the error classification without logging echoed API credentials."""
-    message = _redact_api_key(str(exc), api_key)
-    if message == str(exc):
-        return exc
+    message = _safe_error_text(str(exc), api_key)
     if isinstance(exc, RateLimitError):
         return type(exc)(message, exc.retry_after)
     if isinstance(exc, TransientHttpError):
@@ -442,7 +498,7 @@ class EtherscanClient:
                 self.settings.api_url,
                 params=params,
                 timeout=self.settings.timeout,
-                proxies=self.session.proxies or None,
+                proxies=self.session.proxies.copy() or None,
                 allow_redirects=False,
             ) as response:
                 logger.debug("HTTP %s", response.status_code)
@@ -465,11 +521,12 @@ class EtherscanClient:
                     )
 
                 try:
-                    payload = response.json()
-                except ValueError as exc:
+                    payload = response.json(parse_float=Decimal)
+                except (ValueError, InvalidOperation, RecursionError):
                     self.metrics.invalid_payloads += 1
-                    preview = response.text[:200].replace("\r", " ").replace("\n", " ")
-                    raise InvalidPayloadError(f"Non-JSON response: {preview!r}") from exc
+                    # Redact before truncating so a partially visible key cannot leak.
+                    preview = _safe_error_text(response.text, api_key)[:200]
+                    raise InvalidPayloadError(f"Non-JSON response: {preview!r}") from None
 
                 try:
                     prices = parse_payload(payload)
@@ -493,10 +550,7 @@ class EtherscanClient:
             raise _safe_request_error(exc, api_key) from None
         except EtherscanError as exc:
             self.metrics.failures += 1
-            safe_exc = _safe_api_error(exc, api_key)
-            if safe_exc is exc:
-                raise
-            raise safe_exc from None
+            raise _safe_api_error(exc, api_key) from None
         except Exception:
             self.metrics.failures += 1
             raise
@@ -506,7 +560,16 @@ class EtherscanClient:
 
 def interruptible_wait(seconds: float) -> bool:
     """Return True if interrupted by shutdown."""
-    return stop_event.wait(max(0.0, seconds))
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not shutdown_requested():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return shutdown_requested()
+        # Small waits avoid platform timeout overflow and allow a signal handler
+        # to request shutdown without acquiring the Event's internal lock.
+        if stop_event.wait(min(remaining, SHUTDOWN_POLL_SECONDS)):
+            return True
+    return True
 
 
 def backoff_delay(attempt: int, settings: Settings, retry_after: float | None) -> float:
@@ -529,21 +592,22 @@ def fetch_with_rotation(
     """Fetch one sample with key rotation and bounded, interruptible retries.
 
     Rate-limited and permanently-invalid keys do not consume transient budgets.
+    Each key has at most api_retries + 1 rate-limited responses per sample.
     Transport/HTTP failures use ``transport_retries``; valid HTTP responses with
     malformed/transient API payloads use ``api_retries``.
     """
-    last_error: BaseException | None = None
     api_failures = 0
     transport_failures = 0
     cooldown_waits = 0
+    rate_failures: dict[str, int] = {}
+    exhausted_keys: set[str] = set()
 
-    while not stop_event.is_set():
+    while not shutdown_requested():
         try:
-            key = key_pool.acquire()
+            key = key_pool.acquire(exhausted_keys)
         except NoUsableApiKeys:
             raise
         except AllKeysCoolingDown as exc:
-            last_error = exc
             if cooldown_waits >= settings.api_retries:
                 raise
             cooldown_waits += 1
@@ -555,8 +619,7 @@ def fetch_with_rotation(
 
         try:
             return client.get_gas_prices(key)
-        except PermanentApiKeyError as exc:
-            last_error = exc
+        except PermanentApiKeyError:
             key_pool.disable(key)
             logger.error(
                 "API key rejected permanently; disabled for this process (%d/%d enabled)",
@@ -565,17 +628,20 @@ def fetch_with_rotation(
             )
             continue
         except RateLimitError as exc:
-            last_error = exc
             cooldown = (
                 exc.retry_after
                 if exc.retry_after is not None and exc.retry_after > 0.0
                 else settings.key_cooldown
             )
             key_pool.cooldown(key, cooldown)
+            rate_failures[key] = rate_failures.get(key, 0) + 1
+            # A slow request can outlast another key's cooldown, so counting only
+            # all-keys-cooling waits does not actually bound the number of attempts.
+            if rate_failures[key] > settings.api_retries:
+                exhausted_keys.add(key)
             logger.warning("API key rate-limited; cooling it for %.2fs", cooldown)
             continue
         except (requests.RequestException, TransientHttpError) as exc:
-            last_error = exc
             if transport_failures >= settings.transport_retries:
                 raise
             retry_after = exc.retry_after if isinstance(exc, TransientHttpError) else None
@@ -590,7 +656,6 @@ def fetch_with_rotation(
         except NonRetryableHttpError:
             raise
         except EtherscanError as exc:
-            last_error = exc
             if api_failures >= settings.api_retries:
                 raise
             delay = backoff_delay(api_failures, settings, None)
@@ -602,8 +667,6 @@ def fetch_with_rotation(
             if interruptible_wait(delay):
                 raise InterruptedError("Shutdown requested")
 
-    if last_error is not None:
-        raise EtherscanError("Gas request failed") from last_error
     raise InterruptedError("Shutdown requested")
 
 
@@ -621,7 +684,6 @@ class OutputWriter:
         self.flush = flush
         self._prepend_newline = prepend_newline
         self._csv = csv.writer(stream, lineterminator="\n") if mode == "csv" else None
-        self._header_written = False
         self._console: Any | None = None
         if mode == "csv" and include_header:
             self._write_csv_header()
@@ -631,7 +693,6 @@ class OutputWriter:
         self._csv.writerow(
             ["timestamp", "chain_id", "safe_gwei", "propose_gwei", "fast_gwei", "base_fee_gwei"]
         )
-        self._header_written = True
 
     def write(self, prices: GasPrices, chain_id: str) -> None:
         if self._prepend_newline:
@@ -715,7 +776,7 @@ def run_monitor(
 
     next_run = time.monotonic()
     had_success = False
-    while not stop_event.is_set():
+    while not shutdown_requested():
         try:
             prices = fetch_with_rotation(client, key_pool, settings)
         except InterruptedError:
@@ -727,8 +788,6 @@ def run_monitor(
             logger.error("Network error: %s", exc)
         except EtherscanError as exc:
             logger.error("Etherscan error: %s", exc)
-        except Exception:
-            logger.exception("Unexpected fetch error")
         else:
             # Output errors are intentionally fatal. Continuing after disk-full, broken
             # pipe, encoding or filesystem errors would silently lose samples.
@@ -741,9 +800,10 @@ def run_monitor(
         next_run += interval
         now = time.monotonic()
         if next_run <= now:
-            missed = int((now - next_run) // interval) + 1
-            next_run += missed * interval
-            logger.debug("Skipped %d overdue scheduler tick(s)", missed)
+            overdue = now - next_run
+            # Modulo avoids overflow when the configured interval is extremely small.
+            next_run = max(now + interval - math.fmod(overdue, interval), math.nextafter(now, math.inf))
+            logger.debug("Skipped overdue scheduler tick(s)")
         if interruptible_wait(next_run - time.monotonic()):
             break
 
@@ -802,8 +862,8 @@ def _validated_url(value: str, schemes: set[str], description: str) -> str:
     if (
         parsed.scheme not in schemes
         or not hostname
-        or any(char.isspace() for char in value)
-        or parsed.fragment
+        or any(char.isspace() or not char.isprintable() for char in value)
+        or "#" in value
         or (port is not None and port == 0)
     ):
         raise argparse.ArgumentTypeError(f"must be an absolute {description} without a fragment")
@@ -815,10 +875,14 @@ def http_url(value: str) -> str:
 
 
 def proxy_url(value: str) -> str:
-    return _validated_url(
-        value, {"http", "https", "socks4", "socks5", "socks5h"},
+    validated = _validated_url(
+        value, {"http", "https", "socks4", "socks4a", "socks5", "socks5h"},
         "HTTP(S) or SOCKS proxy URL",
     )
+    parsed = urlparse(validated)
+    if parsed.path not in ("", "/") or parsed.query:
+        raise argparse.ArgumentTypeError("proxy URL must not contain a path or query")
+    return validated
 
 
 def nonnegative_float(value: str) -> float:
@@ -858,39 +922,55 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
 
     output = parser.add_mutually_exclusive_group()
-    output.add_argument("--json", action="store_true", help="JSON Lines output")
+    output.add_argument("--json", "--jsonl", action="store_true", help="JSON Lines output")
     output.add_argument("--csv", action="store_true")
     parser.add_argument("--no-csv-header", action="store_true")
     return parser
 
 
-def install_signal_handlers() -> None:
+def install_signal_handlers() -> dict[int, Any]:
     def handler(signum: int, _frame: Any) -> None:
-        logger.info("Signal %s received; shutting down", signum)
-        stop_event.set()
+        # No logging or locks in a Python signal handler: it may interrupt code
+        # already holding the same lock (including Event.wait()).
+        global _shutdown_signal
+        _shutdown_signal = signum
 
+    previous: dict[int, Any] = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            signal.signal(sig, handler)
+            previous[sig] = signal.signal(sig, handler)
         except (OSError, ValueError):
             pass
+    return previous
+
+
+def restore_signal_handlers(previous: Mapping[int, Any]) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+def open_output(stack: ExitStack, path: Path) -> tuple[TextIO, bool, bool]:
+    """Inspect and append via the same file descriptor (single-writer output)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = stack.enter_context(path.open("a+b"))
+    size = raw.seek(0, os.SEEK_END)
+    prepend_newline = False
+    if size:
+        raw.seek(-1, os.SEEK_END)
+        prepend_newline = raw.read(1) != b"\n"
+    raw.seek(0, os.SEEK_END)
+    stream = stack.enter_context(io.TextIOWrapper(raw, encoding="utf-8", newline=""))
+    return stream, size == 0, prepend_newline
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _shutdown_signal
     stop_event.clear()
+    _shutdown_signal = None
     parser = build_parser()
+    # argparse applies type converters to string defaults as well as CLI values.
     args = parser.parse_args(argv)
-    # argparse does not apply type converters to string defaults supplied by
-    # environment variables. Validate those defaults before making requests.
-    try:
-        args.chain_id = positive_int_text(str(args.chain_id))
-        args.api_url = http_url(args.api_url)
-        if args.proxy is not None:
-            args.proxy = proxy_url(args.proxy)
-    except argparse.ArgumentTypeError as exc:
-        parser.error(str(exc))
     setup_logging(args.log_level, args.structured_logs)
-    install_signal_handlers()
 
     keys = list(dict.fromkeys(
         key.strip() for key in [*args.api_key, *env_api_keys()] if key.strip()
@@ -913,52 +993,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_jitter=args.max_jitter,
     )
     metrics = Metrics()
-    session = create_session(settings, args.proxy)
-    stream: TextIO = sys.stdout
-    owned_stream: TextIO | None = None
-
+    previous_handlers = install_signal_handlers()
     try:
-        output_was_empty = True
-        prepend_newline = False
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            output_was_empty = not args.output.exists() or args.output.stat().st_size == 0
-            if not output_was_empty:
-                with args.output.open("rb") as existing_file:
-                    existing_file.seek(-1, os.SEEK_END)
-                    prepend_newline = existing_file.read(1) not in (b"\r", b"\n")
-            owned_stream = args.output.open("a", encoding="utf-8", newline="")
-            stream = owned_stream
+        # Context-manager exits run inside this try so delayed write/close errors
+        # cannot override an already-returned successful exit code.
+        with create_session(settings, args.proxy) as session, ExitStack() as stack:
+            stream: TextIO = sys.stdout
+            output_was_empty = True
+            prepend_newline = False
+            if args.output is not None:
+                stream, output_was_empty, prepend_newline = open_output(stack, args.output)
 
-        mode = "csv" if args.csv else "jsonl" if args.json else "terminal"
-        writer = OutputWriter(
-            mode=mode,
-            stream=stream,
-            include_header=not args.no_csv_header and output_was_empty,
-            flush=not args.no_flush,
-            prepend_newline=prepend_newline,
-        )
-        client = EtherscanClient(session, settings, metrics)
-        key_pool = ApiKeyPool(keys, settings.key_cooldown)
-        had_success = run_monitor(
-            client, key_pool, writer, settings, args.interval, args.once
-        )
-        if args.once and not had_success:
-            return 1
-        return 0
+            mode = "csv" if args.csv else "jsonl" if args.json else "terminal"
+            writer = OutputWriter(
+                mode=mode,
+                stream=stream,
+                include_header=not args.no_csv_header and output_was_empty,
+                flush=not args.no_flush,
+                prepend_newline=prepend_newline,
+            )
+            client = EtherscanClient(session, settings, metrics)
+            key_pool = ApiKeyPool(keys, settings.key_cooldown)
+            had_success = run_monitor(
+                client, key_pool, writer, settings, args.interval, args.once
+            )
+            # Even --no-flush must report buffered write failures at shutdown.
+            stream.flush()
+        return 1 if args.once and not had_success else 0
     except NoUsableApiKeys as exc:
         logger.error("Cannot continue: %s", exc)
         return 1
     except (OSError, UnicodeError) as exc:
-        logger.error("Output error: %s", exc)
+        logger.error("Output or I/O error: %s", exc)
         return 1
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
         return 130
     finally:
-        session.close()
-        if owned_stream is not None:
-            owned_stream.close()
+        restore_signal_handlers(previous_handlers)
+        if _shutdown_signal is not None:
+            logger.info("Signal %s received; shutting down", _shutdown_signal)
         logger.info(
             "Metrics | attempts=%d | success=%d | failures=%d | rate_limits=%d "
             "| transport_errors=%d | transient_http=%d | invalid_payloads=%d "
